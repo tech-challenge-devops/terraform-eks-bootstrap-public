@@ -1,0 +1,103 @@
+name: Bootstrap (plan / apply / destroy)
+
+# Execução manual em Actions > "Bootstrap (plan / apply / destroy)" > Run workflow.
+# Secrets: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY (e AWS_SESSION_TOKEN no AWS Academy).
+#
+# O state deste repositório é local; a cada execução os recursos que já
+# existem são importados (scripts/import-existing.sh) antes do plan/apply.
+# O destroy esvazia e apaga o bucket e a tabela (scripts/destroy-backend.sh)
+# e só roda depois do destroy do ambiente no terraform-eks-infra.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Ambiente
+        type: choice
+        options: [dev, hml, prd]
+        default: dev
+      action:
+        description: Ação
+        type: choice
+        options: [plan, apply, destroy]
+        default: plan
+      confirm:
+        description: 'Para destroy, digite "destroy-<ambiente>" (ex.: destroy-dev)'
+        type: string
+        required: false
+        default: ""
+      force:
+        description: "Destroy: apaga mesmo que o state do ambiente ainda tenha recursos"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bootstrap-${{ inputs.environment }}
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: "1.9.8"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  bootstrap:
+    name: ${{ inputs.action }} (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    defaults:
+      run:
+        working-directory: environments/${{ inputs.environment }}
+    steps:
+      - name: Confirmar destroy
+        if: inputs.action == 'destroy' && inputs.confirm != format('destroy-{0}', inputs.environment)
+        working-directory: .
+        run: |
+          echo "::error::Para destruir, digite exatamente destroy-${{ inputs.environment }} no campo de confirmação."
+          exit 1
+
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: us-east-1
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Nomes do bucket e da tabela
+        id: names
+        run: |
+          default() { awk -v v="$1" '$0 ~ "variable \""v"\"" {f=1} f && /default/ {gsub(/.*= *"|".*/, ""); print; exit}' variables.tf; }
+          echo "bucket=$(default state_bucket_name)" >> "$GITHUB_OUTPUT"
+          echo "table=$(default lock_table_name)" >> "$GITHUB_OUTPUT"
+
+      - name: terraform init
+        if: inputs.action != 'destroy'
+        run: terraform init
+
+      - name: Importar recursos existentes
+        if: inputs.action != 'destroy'
+        run: ../../scripts/import-existing.sh "${{ steps.names.outputs.bucket }}" "${{ steps.names.outputs.table }}"
+
+      - name: terraform plan
+        if: inputs.action == 'plan'
+        run: terraform plan -no-color
+
+      - name: terraform apply
+        if: inputs.action == 'apply'
+        run: terraform apply -auto-approve
+
+      - name: Destroy do backend
+        if: inputs.action == 'destroy'
+        run: |
+          ../../scripts/destroy-backend.sh "${{ steps.names.outputs.bucket }}" "${{ steps.names.outputs.table }}" \
+            ${{ inputs.force && '--force' || '' }}
